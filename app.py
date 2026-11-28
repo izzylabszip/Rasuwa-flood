@@ -153,16 +153,17 @@ def fmt(n) -> str:
 # --------------------------------------------------------------------------- styling
 st.markdown("""
 <style>
-  .block-container {padding-top: 1.6rem;}
-  .kpi {background:#F3F7FC;border:1px solid #DCE6F2;border-radius:12px;padding:14px 16px;height:100%;}
+  .block-container {padding-top: 1.4rem; max-width: 1250px;}
+  .kpi {background:#F3F7FC;border:1px solid #DCE6F2;border-radius:12px;padding:14px 16px;}
   .kpi .l {font-size:.78rem;color:#1B7A8C;font-weight:700;text-transform:uppercase;letter-spacing:.03em;}
-  .kpi .v {font-size:2.0rem;font-weight:800;color:#1F3864;line-height:1.15;margin-top:4px;}
-  .kpi .s {font-size:.78rem;color:#6b7280;margin-top:2px;}
-  .story {background:#FFFBEA;border-left:5px solid #F2B705;border-radius:8px;padding:12px 16px;font-size:1.02rem;}
-  .pal {border-radius:12px;padding:14px;color:white;min-height:235px;}
-  .pal h4 {margin:0 0 4px 0;color:white;font-size:1.1rem;padding:0;}
-  .pal .big {font-size:1.7rem;font-weight:800;}
+  .kpi .v {font-size:2.1rem;font-weight:800;color:#1F3864;line-height:1.15;margin-top:2px;}
+  .kpi .s {font-size:.78rem;color:#6b7280;}
+  .story {background:#FFFBEA;border-left:5px solid #F2B705;border-radius:8px;padding:12px 16px;font-size:1.02rem;margin:6px 0 4px 0;}
+  .pal {border-radius:12px;padding:14px 16px;color:white;min-height:150px;}
+  .pal .n {font-size:1.05rem;font-weight:700;}
+  .pal .big {font-size:1.9rem;font-weight:800;line-height:1.1;margin-top:4px;}
   .pal .sm {font-size:.82rem;opacity:.95;}
+  h3 {margin-top: .6rem;}
 </style>""", unsafe_allow_html=True)
 
 
@@ -171,19 +172,32 @@ def kpi(col, label, value, sub=""):
                  unsafe_allow_html=True)
 
 
+def nice_table(t: pd.DataFrame, bold_last_col=True, bold_first_col=False):
+    num_cols = list(t.columns)
+    sty = t.style.format(lambda v: "–" if v == 0 else f"{v:,.0f}")
+    body = t.index[:-1] if t.index[-1].startswith("TOTAL") else t.index
+    shade_cols = num_cols[:-1] if bold_last_col and len(num_cols) > 1 else num_cols
+    sty = sty.background_gradient(cmap="Blues", axis=None, subset=pd.IndexSlice[body, shade_cols])
+    if bold_last_col:
+        sty = sty.set_properties(subset=[num_cols[-1]], **{"font-weight": "bold"})
+    if bold_first_col:
+        sty = sty.set_properties(subset=[num_cols[0]], **{"font-weight": "bold"})
+    return sty
+
+
 # --------------------------------------------------------------------------- sidebar
 st.sidebar.title("💧 Rasuwa WASH")
 st.sidebar.caption("UNICEF WASH Nepal · Rasuwa Flood Response")
 up = st.sidebar.file_uploader("Upload a newer 5W Excel file (optional)", type=["xlsx"],
-                              help="The app reads the 5W_Data_Entry sheet. Your file is only used in this session.")
+                              help="Reads the 5W_Data_Entry sheet. Only used while this page is open.")
 default = Path(__file__).parent / "data" / "rasuwa_5w.xlsx"
 if up is not None:
     data_bytes, source = up.getvalue(), up.name
 elif default.exists():
-    data_bytes, source = default.read_bytes(), "Rasuwa - UNICEF_WASH_NEPAL_5Ws_Data_Entry (built in)"
+    data_bytes, source = default.read_bytes(), "Rasuwa 5W Data Entry (built in)"
 else:
     st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
-    st.info("⬅️ Upload the latest 5W Data Entry Excel file in the sidebar to see the dashboard. Your file stays private to your session; nothing is stored online.")
+    st.info("⬅️ Upload the 5W Data Entry Excel file in the sidebar to see the dashboard.")
     st.stop()
 
 try:
@@ -194,170 +208,130 @@ except Exception as e:  # noqa: BLE001
 
 st.sidebar.caption(f"Data: **{source}** · {len(df_all)} entries")
 st.sidebar.divider()
-sel_pal = st.sidebar.multiselect("Palika", PALIKAS, default=PALIKAS)
 statuses = sorted(df_all["status"].unique())
 sel_status = st.sidebar.multiselect("Activity status", statuses, default=statuses)
 drop_rep = st.sidebar.toggle("Leave out repeated entries", value=True,
                              help="Entries typed in twice (same Palika, ward, activity, description, date and numbers).")
-show_empty = st.sidebar.toggle("Show activities with nobody reached yet", value=False)
 
-df = df_all[df_all["palika"].isin(sel_pal) & df_all["status"].isin(sel_status)]
+df = df_all[df_all["status"].isin(sel_status)]
 if drop_rep:
     df = df[~df["repeat"]]
 n_rep = int(df_all["repeat"].sum())
 
 # --------------------------------------------------------------------------- core numbers
 mat = df.pivot_table(index="activity", columns="palika", values="people", aggfunc="sum", fill_value=0)
-mat = mat.reindex(columns=[p for p in PALIKAS if p in sel_pal], fill_value=0)
-if show_empty:
-    mat = mat.reindex(sorted(set(mat.index) | set(ACTIVITIES), key=lambda a: (ACTIVITIES.index(a) if a in ACTIVITIES else 999)),
-                      fill_value=0)
+mat = mat.reindex(columns=PALIKAS, fill_value=0)
 mat["Total"] = mat.sum(axis=1)
+active = mat[mat["Total"] > 0].sort_values("Total", ascending=False)
 total_reach = mat["Total"].sum()
-unique_est = mat.drop(columns="Total").max(axis=0).sum() if len(mat) else 0
 hh = df["hh_reached"].sum()
-acts_done = int((mat["Total"] > 0).sum())
-top_act = mat["Total"].idxmax() if total_reach else "–"
-pal_tot = mat.drop(columns="Total").sum().sort_values(ascending=False)
+acts_done = len(active)
+pal_tot = mat[PALIKAS].sum()
 
 # --------------------------------------------------------------------------- header
 st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
-st.caption("People reached by each WASH activity, by Palika · source: 5W Data Entry sheet")
+st.caption("People reached by each WASH activity, in each Palika · from the 5W Data Entry sheet")
 
-kc = st.columns(4)
-kpi(kc[0], "People reached", fmt(total_reach), "all activities added together")
-kpi(kc[1], "Different people (at least)", fmt(unique_est), "biggest activity in each Palika")
-kpi(kc[2], "Households reached", fmt(hh), "as reported")
-kpi(kc[3], "Activities delivered", f"{acts_done} / {len(ACTIVITIES)}", "of the dropdown activities")
+kc = st.columns(3)
+kpi(kc[0], "People reached", fmt(total_reach), "through all WASH activities")
+kpi(kc[1], "Activities delivered", f"{acts_done}", f"of the {len(ACTIVITIES)} activities in the dropdown")
+kpi(kc[2], "Households reached", fmt(hh), "as reported in the 5W sheet")
 
-st.write("")
 if total_reach:
-    lead = pal_tot.index[0]
+    top_act = active.index[0]
+    lead = pal_tot.idxmax()
     st.markdown(
-        f'<div class="story">📌 So far the WASH response has delivered <b>{acts_done} types of activity</b> across '
-        f'<b>{len(sel_pal)} Palikas</b>, reaching at least <b>{fmt(unique_est)} different people</b>. '
-        f'<b>{lead}</b> has the most activity reach ({fmt(pal_tot.iloc[0])}). '
-        f'The activity reaching the most people is <b>{top_act}</b> ({fmt(mat.loc[top_act, "Total"])} people).</div>',
+        f'<div class="story">📌 <b>{acts_done} WASH activities</b> have reached <b>{fmt(total_reach)} people</b> across '
+        f'Rasuwa\'s 4 Palikas. <b>{lead}</b> has reached the most ({fmt(pal_tot[lead])}). '
+        f'The biggest activity is <b>{top_act}</b> with {fmt(active.loc[top_act, "Total"])} people.</div>',
         unsafe_allow_html=True)
 
-with st.expander("ℹ️ Why are there two people numbers?"):
-    st.write("One distribution is often reported as several activities – for example a hygiene kit, a bucket and a jerrycan "
-             "given to the same families. **People reached** adds every activity, so some people are counted more than once. "
-             "**Different people (at least)** takes the biggest single activity in each Palika, which is a safe minimum.")
+# --- Palika cards
+st.markdown("### Progress by Palika")
+cols = st.columns(4)
+for c, p in zip(cols, PALIKAS):
+    a = mat[p]
+    d = df[df["palika"] == p]
+    top = a.idxmax() if a.sum() else "–"
+    top_short = top if len(top) < 42 else top[:40] + "…"
+    c.markdown(
+        f'<div class="pal" style="background:{PAL_COLORS[p]}"><div class="n">{p}</div>'
+        f'<div class="big">{fmt(a.sum())}</div><div class="sm">people reached</div>'
+        f'<div class="sm" style="margin-top:8px">✅ {int((a > 0).sum())} activities · 🏠 {fmt(d["hh_reached"].sum())} households<br>'
+        f'⭐ {top_short}</div></div>', unsafe_allow_html=True)
 
-tabs = st.tabs(["📊 Activities × Palika", "🏘️ Palika progress", "🔎 One activity", "👧 Who was reached", "⚠️ Data check", "📋 Data"])
+st.write("")
+tabs = st.tabs(["📊 People reached by activity", "🏘️ One Palika in detail", "⚠️ Data check"])
 
-# --------------------------------------------------------------------------- tab 1
+# --------------------------------------------------------------------------- tab 1: the main view
 with tabs[0]:
-    st.subheader("People reached by activity and Palika")
-    show = mat[mat["Total"] > 0] if not show_empty else mat
-    show = show.sort_values("Total", ascending=False) if not show_empty else show
-    tbl = show.copy()
-    tbl.insert(0, "Group", [group_of(a) for a in tbl.index])
-    tbl.index.name = "Activity"
-    tot_row = pd.DataFrame([["", *tbl.drop(columns="Group").sum().tolist()]], columns=tbl.columns, index=["TOTAL (sum of activities)"])
-    tbl = pd.concat([tbl, tot_row])
-    num_cols = [c for c in tbl.columns if c != "Group"]
-    st.dataframe(
-        tbl.style.format({c: lambda v: "–" if v == 0 else f"{v:,.0f}" for c in num_cols})
-        .background_gradient(cmap="Blues", axis=None, subset=pd.IndexSlice[tbl.index[:-1], num_cols[:-1]])
-        .set_properties(subset=["Total"], **{"font-weight": "bold"}),
-        use_container_width=True, height=min(38 * (len(tbl) + 1), 720))
-    st.download_button("⬇️ Download this table (CSV)", tbl.to_csv().encode(), "people_reached_by_activity_palika.csv")
+    show_empty = st.toggle("Show all dropdown activities (including those with nobody reached yet)", value=False)
+    base = mat if show_empty else active
+    if show_empty:
+        order = [a for a in ACTIVITIES if a in base.index] + [a for a in base.index if a not in ACTIVITIES]
+        base = base.reindex(order)
 
-    long = show.drop(columns="Total").reset_index().melt(id_vars="activity", var_name="Palika", value_name="People")
+    long = active[PALIKAS].reset_index().melt(id_vars="activity", var_name="Palika", value_name="People")
     long = long[long["People"] > 0]
-    order = show[show["Total"] > 0].sort_values("Total").index.tolist()
     fig = px.bar(long, y="activity", x="People", color="Palika", orientation="h", color_discrete_map=PAL_COLORS,
-                 category_orders={"activity": order[::-1], "Palika": PALIKAS})
-    fig.update_layout(height=max(380, 30 * len(order) + 120), yaxis_title=None, xaxis_title="People reached",
-                      legend=dict(orientation="h", y=1.04, x=0), margin=dict(l=10, r=10, t=30, b=10), bargap=0.25)
-    fig.update_yaxes(autorange="reversed")
+                 category_orders={"activity": active.index.tolist(), "Palika": PALIKAS},
+                 hover_data={"People": ":,"})
+    tot_lbl = active["Total"]
+    fig.add_trace(go.Scatter(x=tot_lbl.values, y=tot_lbl.index, mode="text", text=[f"  {v:,.0f}" for v in tot_lbl.values],
+                             textposition="middle right", showlegend=False, hoverinfo="skip"))
+    fig.update_layout(height=max(380, 34 * len(active) + 110), yaxis_title=None, xaxis_title="People reached",
+                      legend=dict(orientation="h", y=1.02, x=0, title=None), margin=dict(l=10, r=40, t=40, b=10), bargap=0.3)
+    fig.update_xaxes(range=[0, tot_lbl.max() * 1.15 if len(tot_lbl) else 1])
     st.plotly_chart(fig, use_container_width=True)
 
-# --------------------------------------------------------------------------- tab 2
+    tbl = base[PALIKAS + ["Total"]].copy()
+    tbl.index.name = "Activity"
+    tbl.loc["TOTAL"] = tbl.sum()
+    st.dataframe(nice_table(tbl), use_container_width=True, height=min(36 * (len(tbl) + 1) + 4, 760))
+    st.download_button("⬇️ Download this table (CSV)", tbl.to_csv().encode(), "rasuwa_people_reached_by_activity.csv")
+    st.caption("Note: one distribution is often reported as several activities (for example hygiene kit + bucket for the same families), "
+               "so the TOTAL row can count the same person more than once. Each activity's own number is accurate.")
+
+# --------------------------------------------------------------------------- tab 2: one Palika
 with tabs[1]:
-    st.subheader("Progress in each Palika")
-    cols = st.columns(len(sel_pal) or 1)
-    for c, p in zip(cols, [p for p in PALIKAS if p in sel_pal]):
-        d = df[df["palika"] == p]
-        a = mat[p] if p in mat else pd.Series(dtype=float)
-        top = a.idxmax() if a.sum() else "–"
-        c.markdown(
-            f'<div class="pal" style="background:{PAL_COLORS[p]}"><h4>{p}</h4>'
-            f'<div class="big">{fmt(a.max() if len(a) else 0)}</div><div class="sm">different people (at least)</div><hr style="margin:8px 0;border-color:#ffffff55">'
-            f'<div class="sm">👥 {fmt(a.sum())} activity reach<br>🏠 {fmt(d["hh_reached"].sum())} households<br>'
-            f'✅ {int((a > 0).sum())} activities · {len(d)} entries<br>⭐ Top: {top}</div></div>', unsafe_allow_html=True)
+    p = st.radio("Palika", PALIKAS, horizontal=True, label_visibility="collapsed")
+    d = df[df["palika"] == p]
+    a = mat[p][mat[p] > 0].sort_values(ascending=False)
+    c1, c2, c3 = st.columns(3)
+    kpi(c1, "People reached", fmt(a.sum()), "through all activities")
+    kpi(c2, "Activities delivered", f"{len(a)}")
+    kpi(c3, "Households reached", fmt(d["hh_reached"].sum()))
     st.write("")
-    g = df.groupby(["palika", "group"], as_index=False)["people"].sum()
-    fig = px.bar(g, x="palika", y="people", color="group", color_discrete_map=GROUP_COLORS,
-                 category_orders={"palika": PALIKAS}, labels={"palika": "", "people": "People reached", "group": "Activity group"},
-                 title="People reached by Palika and type of activity")
-    fig.update_layout(height=420, margin=dict(t=60, b=10))
-    st.plotly_chart(fig, use_container_width=True)
-
-    stc = df.groupby(["palika", "status"]).size().reset_index(name="Entries")
-    fig2 = px.bar(stc, y="palika", x="Entries", color="status", orientation="h", category_orders={"palika": PALIKAS},
-                  color_discrete_map={"Completed": "#2CA02C", "Ongoing": "#F2B705", "Planned": "#9CA3AF"},
-                  title="Status of activities (number of entries)", labels={"palika": ""})
-    fig2.update_layout(height=280, margin=dict(t=60, b=10))
-    st.plotly_chart(fig2, use_container_width=True)
-
-
-# --------------------------------------------------------------------------- tab 3
-with tabs[2]:
-    st.subheader("Look at one activity")
-    acts = mat[mat["Total"] > 0].sort_values("Total", ascending=False).index.tolist()
-    if acts:
-        a = st.selectbox("Activity", acts)
-        d = df[df["activity"] == a]
-        c1, c2, c3 = st.columns(3)
-        kpi(c1, "People reached", fmt(d["people"].sum()))
-        kpi(c2, "Households reached", fmt(d["hh_reached"].sum()))
-        kpi(c3, "Entries", fmt(len(d)), "rows in the 5W sheet")
-        st.write("")
-        w = d.groupby(["palika", "ward"], as_index=False)["people"].sum()
-        w["Ward"] = "Ward " + w["ward"]
-        fig = px.bar(w, x="palika", y="people", color="Ward", text="people", category_orders={"palika": PALIKAS},
-                     labels={"palika": "", "people": "People reached"}, title=f"{a} – by Palika and ward")
-        fig.update_traces(texttemplate="%{text:,}")
-        fig.update_layout(height=420, margin=dict(t=60, b=10))
+    if len(a):
+        fig = px.bar(x=a.values, y=a.index, orientation="h", text=[f"{v:,.0f}" for v in a.values],
+                     color_discrete_sequence=[PAL_COLORS[p]], labels={"x": "People reached", "y": ""})
+        fig.update_traces(textposition="outside", cliponaxis=False)
+        fig.update_layout(height=max(300, 36 * len(a) + 90), margin=dict(l=10, r=50, t=20, b=10),
+                          title=f"People reached by activity – {p}")
+        fig.update_yaxes(autorange="reversed")
         st.plotly_chart(fig, use_container_width=True)
+        g = d.groupby("activity")[["people", "hh_reached", "girls", "boys", "women", "men", "pwd"]].sum()
+        g = g.loc[a.index]
+        g.columns = ["People reached", "Households", "Girls (<18)", "Boys (<18)", "Women (18+)", "Men (18+)", "People with disabilities"]
+        g.index.name = "Activity"
+        g.loc["TOTAL"] = g.sum()
+        st.dataframe(nice_table(g[["People reached", "Households", "Girls (<18)", "Boys (<18)", "Women (18+)", "Men (18+)", "People with disabilities"]],
+                                bold_last_col=False, bold_first_col=True),
+                     use_container_width=True, height=min(36 * (len(g) + 1) + 4, 600))
+        n_double = int(d["issue"].str.contains("counted twice").sum())
+        if n_double:
+            st.caption(f"⚠️ In {n_double} entries here, Women + Men already equal the total, so girls/boys are counted twice "
+                       "in the breakdown columns. The People reached column is not affected.")
     else:
-        st.info("No people reached for the current filters.")
+        st.info(f"No people reached recorded for {p} with the current filters.")
 
-# --------------------------------------------------------------------------- tab 4
-with tabs[3]:
-    st.subheader("Who was reached")
-    b = df.groupby("palika")[["girls", "boys", "women", "men", "pwd"]].sum().reindex([p for p in PALIKAS if p in sel_pal])
-    b.columns = ["Girls (<18)", "Boys (<18)", "Women (18+)", "Men (18+)", "People with disabilities"]
-    bl = b.drop(columns="People with disabilities").reset_index().melt(id_vars="palika", var_name="Group", value_name="People")
-    fig = px.bar(bl, x="palika", y="People", color="Group", barmode="group",
-                 color_discrete_sequence=["#F28E2B", "#4E79A7", "#E15759", "#59A14F"], labels={"palika": ""})
-    fig.update_layout(height=400, margin=dict(t=30, b=10))
-    st.plotly_chart(fig, use_container_width=True)
-    b.loc["Total"] = b.sum()
-    st.dataframe(b.style.format("{:,.0f}"), use_container_width=True)
-    n_double = int(df["issue"].str.contains("counted twice").sum())
-    if n_double:
-        st.warning(f"In {n_double} entries Women + Men already equal the total, so girls and boys are counted twice here. "
-                   "Treat this breakdown as a rough guide; the people-reached totals are not affected.")
-
-# --------------------------------------------------------------------------- tab 5
-with tabs[4]:
-    st.subheader("Entries to check in the 5W sheet")
-    st.write(f"**{n_rep} repeated entries** found" + (" – they are left out of all numbers." if drop_rep else " – currently **included** (see sidebar)."))
+# --------------------------------------------------------------------------- tab 3: data check
+with tabs[2]:
+    st.write(f"**{n_rep} repeated entries** found in the sheet" +
+             (" – they are left out of all numbers above." if drop_rep else " – currently **included** (see sidebar)."))
     iss = df_all[df_all["issue"] != ""].sort_values(["repeat", "sheet_row"], ascending=[False, True])
     iss = iss[["sheet_row", "palika", "ward", "activity", "people", "issue"]]
-    iss.columns = ["Excel row", "Palika", "Ward", "Activity", "People reached", "What looks wrong"]
-    st.dataframe(iss, use_container_width=True, hide_index=True, height=min(38 * (len(iss) + 1), 600))
+    iss.columns = ["Excel row", "Palika", "Ward", "Activity", "People reached", "What to fix in the 5W sheet"]
+    st.dataframe(iss, use_container_width=True, hide_index=True, height=min(36 * (len(iss) + 1) + 4, 600))
 
-# --------------------------------------------------------------------------- tab 6
-with tabs[5]:
-    st.subheader("Entries used (only the columns that matter)")
-    out = df[["sheet_row", "palika", "ward", "activity", "status", "hh_reached", "people", "girls", "boys", "women", "men", "pwd"]].copy()
-    out.columns = ["Excel row", "Palika", "Ward", "Activity", "Status", "Households", "People reached", "Girls", "Boys", "Women", "Men", "PWD"]
-    st.dataframe(out, use_container_width=True, hide_index=True)
-    st.download_button("⬇️ Download (CSV)", out.to_csv(index=False).encode(), "rasuwa_wash_entries.csv")
-
-st.caption("Built from the UNICEF WASH 5W Data Entry template · upload a new file in the sidebar any time to refresh.")
+st.caption("UNICEF WASH Nepal · Rasuwa Flood Response · built from the 5W Data Entry sheet")
