@@ -83,6 +83,21 @@ def _find_cols(header):
     return out
 
 
+def parse_date(v):
+    """Dates in the 5W sheet come as real dates or typed text like 23/11/2026 or 13.09.2026."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return pd.NaT
+    if isinstance(v, (pd.Timestamp,)) or hasattr(v, "year"):
+        return pd.Timestamp(v).normalize()
+    t = str(v).strip()
+    for f in ("%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d-%b-%Y"):
+        try:
+            return pd.Timestamp(pd.to_datetime(t, format=f))
+        except (ValueError, TypeError):
+            pass
+    return pd.NaT
+
+
 @st.cache_data(show_spinner="Reading the 5W sheet…")
 def load(file_bytes: bytes) -> pd.DataFrame:
     xl = pd.ExcelFile(io.BytesIO(file_bytes))
@@ -106,7 +121,8 @@ def load(file_bytes: bytes) -> pd.DataFrame:
     df["status"] = df.get("status", pd.Series("", index=df.index)).fillna("Not set").astype(str).str.strip()
     df["ward"] = df.get("ward", pd.Series("", index=df.index)).apply(
         lambda v: "?" if isinstance(v, pd.Timestamp) else ("" if pd.isna(v) else str(v)))
-    df["start"] = pd.to_datetime(df.get("start"), errors="coerce", dayfirst=True)
+    df["start_raw"] = df.get("start", pd.Series("", index=df.index)).astype(str).str.strip()
+    df["start"] = df.get("start", pd.Series(None, index=df.index)).map(parse_date)
     for c in ["description", "location"]:
         df[c] = df.get(c, pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
 
@@ -228,24 +244,127 @@ hh = df["hh_reached"].sum()
 acts_done = len(active)
 pal_tot = mat[PALIKAS].sum()
 
-# --------------------------------------------------------------------------- header
+# --------------------------------------------------------------------------- weekly indicators
+import datetime as _dt
+
+WATER_SUPPLY_ITEMS = ("Household water storage", "Household water treatment")
+
+
+def indicator_rows(d: pd.DataFrame, code: str) -> pd.DataFrame:
+    a, g = d["activity"], d["group"]
+    if code == "W2":
+        return d[g == "Water"]
+    if code == "W3S":
+        return d[g == "Sanitation & Handwashing"]
+    if code in ("W3M",):
+        return d[a.str.startswith(("Hygiene promotion", "Hygiene supplies - Standard hygiene kit", "Hygiene supplies - MHM"))]
+    if code == "W4":
+        return d
+    if code == "W5H":
+        return d[(g == "Hygiene") | a.str.startswith("Household water treatment")]
+    if code == "W5S":
+        return d[a.str.startswith(("Hygiene supplies",) + WATER_SUPPLY_ITEMS)]
+    return d.iloc[0:0]
+
+
+def people_for(d: pd.DataFrame, code: str) -> pd.Series:
+    """Number counted per row for this indicator."""
+    if code == "W3M":
+        # if Women+Men already equal the total, the girls are inside 'Women' – don't add them again
+        inside = (d["women"] + d["men"] == d["people"]) & (d["girls"] + d["boys"] > 0)
+        v = d["women"] + d["girls"].where(~inside, 0)
+        return v.clip(upper=d["people"].where(d["people"] > 0, v))
+    if code == "W4":
+        return (d["girls"] + d["boys"]).clip(upper=d["people"].where(d["people"] > 0, d["girls"] + d["boys"]))
+    return d["people"]
+
+
+def indicator_value(d: pd.DataFrame, code: str) -> float:
+    """Same families reported under several activities (kit + bucket + filter on the same day, same place,
+    same number of people) are counted ONCE per indicator."""
+    r = indicator_rows(d, code).copy()
+    if r.empty:
+        return 0.0
+    r["_v"] = people_for(r, code)
+    r["_loc"] = r["location"].str.lower().str.replace(r"[^a-z0-9]", "", regex=True)
+    ev = r.groupby(["palika", "ward", "_loc", "start_raw", "people"], dropna=False)["_v"].max()
+    return float(ev.sum())
+
+
+tg_path = Path(__file__).parent / "data" / "targets.csv"
+targets = pd.read_csv(tg_path) if tg_path.exists() else pd.DataFrame(columns=["code", "output", "indicator", "target", "how"])
+
+from zoneinfo import ZoneInfo
+today = _dt.datetime.now(ZoneInfo("Asia/Kathmandu")).date()
+last_fri = today - _dt.timedelta(days=(today.weekday() - 4) % 7)   # reporting weeks run Friday to Friday
+default_week = (last_fri - _dt.timedelta(days=7), last_fri)
+
 st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
-st.caption("People reached by each WASH activity, in each Palika · from the 5W Data Entry sheet")
+st.caption("Key activities implemented and progress achieved · calculated from the 5W Data Entry sheet")
 
-kc = st.columns(3)
-kpi(kc[0], "People reached", fmt(total_reach), "through all WASH activities")
-kpi(kc[1], "Activities delivered", f"{acts_done}", f"of the {len(ACTIVITIES)} activities in the dropdown")
-kpi(kc[2], "Households reached", fmt(hh), "as reported in the 5W sheet")
+wk = st.date_input("Reporting week (by activity start date)", value=default_week, format="DD/MM/YYYY")
+wk_start, wk_end = (wk if isinstance(wk, (list, tuple)) and len(wk) == 2 else default_week)
+in_week = df["start"].between(pd.Timestamp(wk_start), pd.Timestamp(wk_end))
+week_label = f"This week ({wk_start:%d %b} – {wk_end:%d %b})"
 
-if total_reach:
-    top_act = active.index[0]
-    lead = pal_tot.idxmax()
-    st.markdown(
-        f'<div class="story">📌 <b>{acts_done} WASH activities</b> have reached <b>{fmt(total_reach)} people</b> across '
-        f'Rasuwa\'s 4 Palikas. <b>{lead}</b> has reached the most ({fmt(pal_tot[lead])}). '
-        f'The biggest activity is <b>{top_act}</b> with {fmt(active.loc[top_act, "Total"])} people.</div>',
-        unsafe_allow_html=True)
+OUT_COLORS = {"W2": ("#E4E0F0", "#1F6E9C"), "W3S": ("#E9E9E9", "#9C6B00"), "W3M": ("#E9E9E9", "#9C6B00"),
+              "W4": ("#CFE8F3", "#6B3FA0"), "W5H": ("#D5EEDD", "#2E7D4F"), "W5S": ("#D5EEDD", "#2E7D4F")}
+rows, export = [], []
+for _, t in targets.iterrows():
+    cum = indicator_value(df, t["code"])
+    wkv = indicator_value(df[in_week], t["code"])
+    pct = cum / t["target"] * 100 if t["target"] else 0
+    bg, fg = OUT_COLORS.get(t["code"], ("#F3F4F6", "#1F3864"))
+    bar_c = "#2CA02C" if pct >= 100 else ("#1B7A8C" if pct >= 50 else "#F2B705")
+    rows.append(
+        f'<tr style="background:{bg}"><td style="color:{fg};font-weight:700">{t["output"]}</td>'
+        f'<td style="font-weight:600">{t["indicator"]}</td><td class="r">{int(t["target"]):,}</td>'
+        f'<td class="r big">{cum:,.0f}</td><td class="r">{wkv:,.0f}</td>'
+        f'<td><div class="bar"><div style="width:{min(pct, 100):.0f}%;background:{bar_c}"></div></div>'
+        f'<div class="pct">{pct:.0f}%</div></td></tr>')
+    export.append({"Output": t["output"], "Indicator": t["indicator"], "Target": int(t["target"]),
+                   "Cumulative data": round(cum), week_label: round(wkv), "% of target": round(pct, 1)})
 
+st.markdown("""
+<style>
+ table.ind {width:100%;border-collapse:collapse;font-size:.95rem}
+ table.ind th {background:#4B3577;color:#fff;text-align:left;padding:9px 10px;font-weight:700}
+ table.ind td {padding:10px;border-bottom:2px solid #fff;vertical-align:middle}
+ table.ind td.r, table.ind th.r {text-align:right}
+ table.ind td.big {font-size:1.25rem;font-weight:800;color:#1F3864}
+ .bar {background:#ffffffaa;border-radius:6px;height:12px;width:100%;min-width:90px;overflow:hidden;border:1px solid #c9c9c9}
+ .bar div {height:100%}
+ .pct {font-size:.8rem;font-weight:700;margin-top:2px}
+ .ind-wrap {border-radius:10px;overflow-x:auto;border:1px solid #ddd}
+</style>""", unsafe_allow_html=True)
+st.markdown(
+    '<div class="ind-wrap"><table class="ind"><tr><th>Output</th><th>Indicator</th><th class="r">Target</th>'
+    f'<th class="r">Cumulative data</th><th class="r">{week_label}</th><th style="min-width:120px">Progress</th></tr>'
+    + "".join(rows) + "</table></div>", unsafe_allow_html=True)
+
+exp_df = pd.DataFrame(export)
+c1, c2 = st.columns([2, 3])
+xbuf = io.BytesIO()
+with pd.ExcelWriter(xbuf, engine="openpyxl") as xw:
+    exp_df.to_excel(xw, index=False, sheet_name="Progress")
+c1.download_button("⬇️ Download for weekly report (Excel)", xbuf.getvalue(),
+                   f"Rasuwa_WASH_progress_{wk_end:%d%b%Y}.xlsx")
+with st.expander("How each indicator is calculated"):
+    st.markdown("\n".join(f"- **{t['output']} – {t['indicator']}**: {t['how']}" for _, t in targets.iterrows()))
+    st.markdown("- When the same families are reported under several activities (for example hygiene kit, bucket and Piyush "
+                "given on the same day, at the same place, to the same number of people), they are **counted once** per indicator.\n"
+                "- *This week* uses the activity start date. Repeated entries are left out. Targets are in `data/targets.csv`.")
+    undated = int(df["start"].isna().sum())
+    if undated:
+        st.caption(f"{undated} entries have no readable start date: they count in Cumulative but cannot be placed in a week.")
+
+with st.expander("Indicators by Palika (cumulative)"):
+    pp = pd.DataFrame({p: [indicator_value(df[df["palika"] == p], c) for c in targets["code"]] for p in PALIKAS},
+                      index=[f'{o} – {i}' for o, i in zip(targets["output"], targets["indicator"])])
+    pp["Target"] = targets["target"].values
+    st.dataframe(pp.style.format("{:,.0f}"), use_container_width=True)
+
+st.divider()
 # --- Palika cards
 st.markdown("### Progress by Palika")
 cols = st.columns(4)

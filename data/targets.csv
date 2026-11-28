@@ -1,0 +1,7 @@
+code,output,indicator,target,how
+W2,W2 Water Supply,People with water access,8000,"All water activities: water treatment, tanks (tanki), chlorination, water storage, water-quality testing, water supply repair"
+W3S,W3 Sanitation,People with sanitation access,10600,"Toilets, handwashing and other sanitation activities"
+W3M,W3 Sanitation,Women and girls reached with MHM,2120,"Women + girls from hygiene promotion and hygiene kit distribution (kits contain sanitary pads)"
+W4,W4 WASH in Schools/TLC,Children with WASH in schools/TLC/HCFs,4250,"All children (girls + boys) reached through CFS and other activities"
+W5H,W5 Hygiene,Hygiene promotion reach,10600,"Hygiene promotion + hygiene kit distribution + water filter / Piyush distribution (promotion is done during distributions)"
+W5S,W5 Hygiene,People reached with WASH supplies,4250,"Hygiene kits and any supplies (bucket, jerrycan, filter, Piyush, other hygiene items) – one person is never counted twice"
