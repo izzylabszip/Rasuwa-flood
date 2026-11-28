@@ -7,7 +7,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="Rasuwa WASH – People Reached", page_icon="💧", layout="wide")
+st.set_page_config(page_title="Rasuwa Flood – UNICEF WASH Nepal", page_icon="💧", layout="wide")
 
 PALIKAS = ["Gosaikunda", "Uttargaya", "Kalika", "Aamachhodingmo"]
 PAL_COLORS = {"Gosaikunda": "#2E75B6", "Uttargaya": "#ED7D31", "Kalika": "#70AD47", "Aamachhodingmo": "#7F5FA8"}
@@ -173,16 +173,16 @@ def kpi(col, label, value, sub=""):
 
 # --------------------------------------------------------------------------- sidebar
 st.sidebar.title("💧 Rasuwa WASH")
-st.sidebar.caption("UNICEF · Rasuwa Flood Response")
-up = st.sidebar.file_uploader("Upload the latest 5W Excel file", type=["xlsx"],
+st.sidebar.caption("UNICEF WASH Nepal · Rasuwa Flood Response")
+up = st.sidebar.file_uploader("Upload a newer 5W Excel file (optional)", type=["xlsx"],
                               help="The app reads the 5W_Data_Entry sheet. Your file is only used in this session.")
 default = Path(__file__).parent / "data" / "rasuwa_5w.xlsx"
 if up is not None:
     data_bytes, source = up.getvalue(), up.name
 elif default.exists():
-    data_bytes, source = default.read_bytes(), "latest copy shared with the app"
+    data_bytes, source = default.read_bytes(), "Rasuwa - UNICEF_WASH_NEPAL_5Ws_Data_Entry (built in)"
 else:
-    st.title("Rasuwa Flood Response – WASH progress")
+    st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
     st.info("⬅️ Upload the latest 5W Data Entry Excel file in the sidebar to see the dashboard. Your file stays private to your session; nothing is stored online.")
     st.stop()
 
@@ -221,7 +221,7 @@ top_act = mat["Total"].idxmax() if total_reach else "–"
 pal_tot = mat.drop(columns="Total").sum().sort_values(ascending=False)
 
 # --------------------------------------------------------------------------- header
-st.title("Rasuwa Flood Response – WASH progress")
+st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
 st.caption("People reached by each WASH activity, by Palika · source: 5W Data Entry sheet")
 
 kc = st.columns(4)
