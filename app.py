@@ -1,5 +1,6 @@
 """Rasuwa Flood Response – UNICEF WASH: People Reached Dashboard (Streamlit)."""
 import io
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -75,6 +76,7 @@ COLS = {  # our name -> words that identify the column header in the 5W sheet
     "pwd": ["PEOPLE WITH DISABILITIES"], "status": ["ACTIVITY STATUS"], "start": ["ACTIVITY START DATE"],
     "act_indicator": ["ACTIVITY INDICATOR"], "act_unit": ["ACTIVITY INDICATOR UNIT"], "act_reached": ["ACTIVITY REACHED"],
     "items_dist": ["NUMBER OF RELIEF ITEMS DISTRIBUTED"],
+    "notes": ["NOTES"], "gps": ["GPS LOCATION"], "remarks": ["REMARK"],
 }
 
 
@@ -106,6 +108,30 @@ def parse_date(v):
         except (ValueError, TypeError):
             pass
     return pd.NaT
+
+
+def ecoli_result(t: str) -> str:
+    """Read the E. coli result from a remark: 'found', 'absent' or 'unknown'."""
+    t = re.sub(r"e\s*[.\-]?\s*coli", "e coli", str(t).lower())
+    t = t.replace("e.coli", "e coli").replace("e-coli", "e coli").replace("ecoli", "e coli")
+    if "coli" not in t:
+        return "absent" if re.search(r"all parameters? (was|were|are|is) (with)?in", t) and not re.search(r"exc?ep?t", t) else "unknown"
+    if re.search(r"(exc?ep?t|expect)\w*\s+(for\s+)?e coli", t) or re.search(
+            r"e coli[^.|]{0,40}(detected|present|positive|found|fail|not within|exceed|contamin)", t) and not re.search(
+            r"e coli[^.|]{0,40}(not detected|not present|not found|absent|negative|nil|\b0\b)", t):
+        return "found"
+    if re.search(r"e coli[^.|]{0,40}(not detected|not present|not found|absent|negative|nil|\b0\b|within)", t):
+        return "absent"
+    return "unknown"
+
+
+GENERIC = {"yojana", "dwss", "khanepani", "source", "water", "school", "ward", "spring", "system", "supply", "tank", "tanki",
+           "storage", "sano", "thulo", "the", "and", "for", "with", "wsuc", "chlorination", "disinfection", "jibjibe",
+           "jibejibe", "hospital", "khola", "community", "site"}
+
+
+def site_words(t: str) -> set:
+    return {w for w in re.findall(r"[a-z]{4,}", str(t).lower()) if w not in GENERIC}
 
 
 @st.cache_data(show_spinner="Reading the 5W sheet…")
@@ -158,6 +184,22 @@ def load(file_bytes: bytes) -> pd.DataFrame:
     first_row = df.groupby(key + ["_desc", "_start"])["sheet_row"].transform("first")
     df["repeat_of"] = first_row.where(df["repeat"])
 
+    # --- water-quality rule: people served by a tested source count only when E. coli is absent,
+    #     or when E. coli was found and that site has since been chlorinated (EW5).
+    parts = [df[c].fillna("").astype(str) for c in ("notes", "gps", "remarks") if c in df]
+    df["remark_text"] = (pd.concat(parts, axis=1).agg(" | ".join, axis=1) if parts else pd.Series("", index=df.index)).str.lower()
+    df["ecoli"] = df["remark_text"].map(ecoli_result)
+    is_test = df["code"].str.startswith("EW6")
+    chl = df[df["code"].str.startswith("EW5")]
+    df["chlorinated"] = False
+    for i in df.index[is_test & (df["ecoli"] == "found")]:
+        r = df.loc[i]
+        same = chl[(chl["palika"] == r["palika"]) & (chl["ward"] == r["ward"])]
+        site = site_words(r["location"])
+        if any(site & (site_words(x["location"]) | site_words(x["description"])) for _, x in same.iterrows()):
+            df.at[i, "chlorinated"] = True
+    df["water_ok"] = ~is_test | (df["ecoli"] == "absent") | df["chlorinated"]
+
     # --- data quality notes
     br = df[["girls", "boys", "women", "men"]].sum(axis=1)
     notes = []
@@ -171,6 +213,9 @@ def load(file_bytes: bytes) -> pd.DataFrame:
             n.append("Women + Men already equal the total, so girls/boys are counted twice")
         elif r["people"] > 0 and br[i] > r["people"]:
             n.append("Girls + Boys + Women + Men is more than the total")
+        if r["code"].startswith("EW6") and not r["water_ok"]:
+            n.append("E. coli found – not counted until this site is chlorinated" if r["ecoli"] == "found"
+                     else "E. coli result not written in remarks – not counted until a result is added")
         if r["ward"] == "?":
             n.append("Ward number became a date")
         if r["activity"] == "(activity not selected)":
@@ -275,6 +320,7 @@ import datetime as _dt
 
 def indicator_rows(d: pd.DataFrame, code: str) -> pd.DataFrame:
     """Which 5W rows feed each weekly indicator – based on the reference codes."""
+    d = d[d["water_ok"]]          # tested sources with E. coli (and not yet chlorinated) are not counted
     c, g = d["code"], d["group"]
     if code == "W2":            # Water area: EW1-EW6, WR1-WR3
         return d[g == "Water"]
@@ -375,6 +421,10 @@ c1.download_button("⬇️ Download for weekly report (Excel)", xbuf.getvalue(),
                    f"Rasuwa_WASH_progress_{wk_end:%d%b%Y}.xlsx")
 with st.expander("How each indicator is calculated"):
     st.markdown("\n".join(f"- **{t['output']} – {t['indicator']}**: {t['how']}" for _, t in targets.iterrows()))
+    st.markdown("- **Water-quality testing (EW6)**: people served by a tested source are counted only when the remarks say "
+                "E. coli was **not** found (e.g. *all parameters within NDWQS standard*). If E. coli was found "
+                "(e.g. *…standard except e coli*), they are **not counted until that site is chlorinated** (an EW5 chlorination "
+                "entry for the same Palika, ward and site). Entries with no result written are not counted either.")
     st.markdown("- When the same families are reported under several activities (for example hygiene kit, bucket and Piyush "
                 "given on the same day, at the same place, to the same number of people), they are **counted once** per indicator.\n"
                 "- *This week* uses the activity start date. Repeated entries are left out. Targets are in `data/targets.csv`.")
