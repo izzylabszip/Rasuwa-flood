@@ -11,8 +11,7 @@ st.set_page_config(page_title="Rasuwa Flood – UNICEF WASH Nepal", page_icon="�
 
 PALIKAS = ["Gosaikunda", "Uttargaya", "Kalika", "Aamachhodingmo"]
 PAL_COLORS = {"Gosaikunda": "#2E75B6", "Uttargaya": "#ED7D31", "Kalika": "#70AD47", "Aamachhodingmo": "#7F5FA8"}
-GROUP_COLORS = {"Water": "#2E75B6", "Sanitation & Handwashing": "#70AD47", "Environmental Health": "#A5A5A5",
-                "Hygiene": "#ED7D31", "Other": "#7F7F7F"}
+GROUP_COLORS = {"Water": "#2E75B6", "Sanitation": "#70AD47", "Hygiene": "#ED7D31", "Other WASH": "#7F7F7F"}
 
 # The 57 activities in the column N dropdown of the 5W template (same order)
 ACTIVITIES = [
@@ -44,17 +43,26 @@ ACTIVITIES = [
 ]
 
 
+REF_PATH = Path(__file__).parent / "data" / "indicator_reference.csv"
+REF = pd.read_csv(REF_PATH) if REF_PATH.exists() else pd.DataFrame(columns=["area", "parent_code", "parent", "code", "activity", "indicator", "unit"])
+REF_BY_ACT = REF.set_index("activity").to_dict("index")
+
+
+if len(REF):
+    ACTIVITIES = REF["activity"].tolist()
+
+
 def group_of(a: str) -> str:
-    p = str(a).split(" - ")[0]
-    if p in ("Emergency sanitation", "Sanitation facility", "Handwashing facility", "Bathing facility") or p.startswith("Desludging"):
-        return "Sanitation & Handwashing"
-    if p.startswith(("Solid waste", "Drainage", "Environmental", "Community clean", "Vector")):
-        return "Environmental Health"
-    if p.startswith(("Hygiene", "WASH communication")):
-        return "Hygiene"
-    if p.startswith("Other WASH") or a not in ACTIVITIES:
-        return "Other"
-    return "Water"
+    """WASH Area from the Nepal WASH Activity & Indicator Reference (25 Sep 2026)."""
+    r = REF_BY_ACT.get(str(a))
+    if r:
+        return r["area"]
+    return "Other WASH"
+
+
+def code_of(a: str) -> str:
+    r = REF_BY_ACT.get(str(a))
+    return r["code"] if r else "–"
 
 
 # --------------------------------------------------------------------------- data loading
@@ -65,6 +73,8 @@ COLS = {  # our name -> words that identify the column header in the 5W sheet
     "people": ["TOTAL NUMBER OF BENEFICIARIES REACHED"],
     "girls": ["GIRLS"], "boys": ["BOYS"], "women": ["WOMEN (18"], "men": ["MEN  (18", "MEN (18"],
     "pwd": ["PEOPLE WITH DISABILITIES"], "status": ["ACTIVITY STATUS"], "start": ["ACTIVITY START DATE"],
+    "act_indicator": ["ACTIVITY INDICATOR"], "act_unit": ["ACTIVITY INDICATOR UNIT"], "act_reached": ["ACTIVITY REACHED"],
+    "items_dist": ["NUMBER OF RELIEF ITEMS DISTRIBUTED"],
 }
 
 
@@ -114,7 +124,7 @@ def load(file_bytes: bytes) -> pd.DataFrame:
                     .str.replace("Rural Municipality", "", regex=False).str.strip())
     df["activity"] = df["activity"].fillna("(activity not selected)").astype(str).str.strip()
     df["group"] = df["activity"].map(group_of)
-    for c in ["hh_reached", "people_targeted", "people", "girls", "boys", "women", "men", "pwd"]:
+    for c in ["hh_reached", "people_targeted", "people", "girls", "boys", "women", "men", "pwd", "act_reached", "items_dist"]:
         if c not in df:
             df[c] = 0
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
@@ -123,7 +133,15 @@ def load(file_bytes: bytes) -> pd.DataFrame:
         lambda v: "?" if isinstance(v, pd.Timestamp) else ("" if pd.isna(v) else str(v)))
     df["start_raw"] = df.get("start", pd.Series("", index=df.index)).astype(str).str.strip()
     df["start"] = df.get("start", pd.Series(None, index=df.index)).map(parse_date)
-    for c in ["description", "location"]:
+    df["code"] = df["activity"].map(code_of)
+    df["std_indicator"] = df["activity"].map(lambda a: REF_BY_ACT.get(a, {}).get("indicator", ""))
+    df["std_unit"] = df["activity"].map(lambda a: REF_BY_ACT.get(a, {}).get("unit", ""))
+    # output quantity for the standard indicator: Households -> households reached; otherwise ACTIVITY REACHED,
+    # falling back to NUMBER OF RELIEF ITEMS DISTRIBUTED (kits, facilities, materials...)
+    is_hh = df["std_unit"].str.strip().str.lower() == "households"
+    other = df["act_reached"].where(df["act_reached"] > 0, df["items_dist"])
+    df["output"] = df["hh_reached"].where(is_hh, other)
+    for c in ["description", "location", "act_indicator"]:
         df[c] = df.get(c, pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
 
     # --- repeated entries: same Palika, ward, activity, description, numbers and start date
@@ -157,6 +175,12 @@ def load(file_bytes: bytes) -> pd.DataFrame:
             n.append("Ward number became a date")
         if r["activity"] == "(activity not selected)":
             n.append("Activity not selected")
+        elif r["code"] == "OT1":
+            n.append("Other WASH activity – agree an indicator with the WASH IMO; not counted in the indicator table")
+        if r["std_indicator"] and r["act_indicator"] and r["act_indicator"].strip().lower() != str(r["std_indicator"]).strip().lower():
+            n.append(f"Indicator doesn't match the reference – should be: {r['std_indicator']}")
+        if r["std_indicator"] and r["people"] > 0 and r["output"] == 0:
+            n.append(f"Output not entered ({r['std_unit']})")
         notes.append("; ".join(n))
     df["issue"] = notes
     return df.drop(columns=["_desc", "_start"])
@@ -247,23 +271,23 @@ pal_tot = mat[PALIKAS].sum()
 # --------------------------------------------------------------------------- weekly indicators
 import datetime as _dt
 
-WATER_SUPPLY_ITEMS = ("Household water storage", "Household water treatment")
 
 
 def indicator_rows(d: pd.DataFrame, code: str) -> pd.DataFrame:
-    a, g = d["activity"], d["group"]
-    if code == "W2":
+    """Which 5W rows feed each weekly indicator – based on the reference codes."""
+    c, g = d["code"], d["group"]
+    if code == "W2":            # Water area: EW1-EW6, WR1-WR3
         return d[g == "Water"]
-    if code == "W3S":
-        return d[g == "Sanitation & Handwashing"]
-    if code in ("W3M",):
-        return d[a.str.startswith(("Hygiene promotion", "Hygiene supplies - Standard hygiene kit", "Hygiene supplies - MHM"))]
-    if code == "W4":
-        return d
-    if code == "W5H":
-        return d[(g == "Hygiene") | a.str.startswith("Household water treatment")]
-    if code == "W5S":
-        return d[a.str.startswith(("Hygiene supplies",) + WATER_SUPPLY_ITEMS)]
+    if code == "W3S":           # Sanitation area: ES1-ES5, EN1-EN3
+        return d[g == "Sanitation"]
+    if code == "W3M":           # hygiene promotion (HP1) + hygiene kits / MHM kits (HS1.1, HS1.2)
+        return d[c.str.startswith("HP1") | c.isin(["HS1.1", "HS1.2"])]
+    if code == "W4":            # children reached through any activity (excl. Other WASH)
+        return d[c != "OT1"]
+    if code == "W5H":           # Hygiene area (HS, HP) + household water treatment (EW3, Piyush/filters)
+        return d[(g == "Hygiene") | c.str.startswith("EW3")]
+    if code == "W5S":           # supplies: hygiene supplies (HS1) + household water treatment (EW3) + storage (EW4)
+        return d[c.str.startswith(("HS1", "EW3", "EW4"))]
     return d.iloc[0:0]
 
 
@@ -380,7 +404,7 @@ for c, p in zip(cols, PALIKAS):
         f'⭐ {top_short}</div></div>', unsafe_allow_html=True)
 
 st.write("")
-tabs = st.tabs(["📊 People reached by activity", "🏘️ One Palika in detail", "⚠️ Data check"])
+tabs = st.tabs(["📊 People reached by activity", "📐 Activity indicators", "🏘️ One Palika in detail", "⚠️ Data check"])
 
 # --------------------------------------------------------------------------- tab 1: the main view
 with tabs[0]:
@@ -404,6 +428,7 @@ with tabs[0]:
     st.plotly_chart(fig, use_container_width=True)
 
     tbl = base[PALIKAS + ["Total"]].copy()
+    tbl.index = [f"{code_of(a)}  {a}" for a in tbl.index]
     tbl.index.name = "Activity"
     tbl.loc["TOTAL"] = tbl.sum()
     st.dataframe(nice_table(tbl), use_container_width=True, height=min(36 * (len(tbl) + 1) + 4, 760))
@@ -411,8 +436,50 @@ with tabs[0]:
     st.caption("Note: one distribution is often reported as several activities (for example hygiene kit + bucket for the same families), "
                "so the TOTAL row can count the same person more than once. Each activity's own number is accurate.")
 
-# --------------------------------------------------------------------------- tab 2: one Palika
+# --------------------------------------------------------------------------- tab 2: activity indicators (reference)
 with tabs[1]:
+    st.markdown("Each activity's **standard indicator and unit** from the *Nepal WASH Activity & Indicator Reference "
+                "(25 Sep 2026)*, with the output achieved in each Palika.")
+    out = df[df["code"] != "–"].pivot_table(index="activity", columns="palika", values="output", aggfunc="sum", fill_value=0)
+    out = out.reindex(columns=PALIKAS, fill_value=0)
+    out["Total achieved"] = out.sum(axis=1)
+    ppl = df.groupby("activity")["people"].sum()
+    n_rows = df.groupby("activity").size()
+    n_blank = df[(df["output"] == 0) & (df["people"] > 0)].groupby("activity").size()
+    acts_here = [a for a in ACTIVITIES if a in n_rows.index]
+    show_all_ind = st.toggle("Show all 57 reference activities", value=False, key="all_ind")
+    lst = ACTIVITIES if show_all_ind else acts_here
+    recs = []
+    for a in lst:
+        r = REF_BY_ACT.get(a, {})
+        o = out.loc[a] if a in out.index else pd.Series(0, index=PALIKAS + ["Total achieved"])
+        recs.append({"Code": r.get("code", ""), "Activity": a,
+                     "Standard indicator": r.get("indicator", ""), "Unit": r.get("unit", ""),
+                     "Total achieved": o["Total achieved"], **{p: o[p] for p in PALIKAS},
+                     "People reached": ppl.get(a, 0), "Entries missing output": int(n_blank.get(a, 0))})
+    ind = pd.DataFrame(recs)
+    numc = PALIKAS + ["Total achieved", "People reached", "Entries missing output"]
+    st.dataframe(
+        ind.style.format({c: (lambda v: "–" if v == 0 else f"{v:,.0f}") for c in numc})
+        .background_gradient(cmap="Blues", axis=None, subset=PALIKAS)
+        .set_properties(subset=["Total achieved"], **{"font-weight": "bold"})
+        .map(lambda v: "color:#C00000;font-weight:700" if isinstance(v, (int, float)) and v > 0 else "", subset=["Entries missing output"]),
+        use_container_width=True, hide_index=True, height=min(36 * (len(ind) + 1) + 4, 760),
+        column_config={"Activity": st.column_config.TextColumn(width="medium"),
+                       "Standard indicator": st.column_config.TextColumn(width="large")})
+    st.download_button("⬇️ Download (CSV)", ind.to_csv(index=False).encode(), "rasuwa_activity_indicators.csv", key="dl_ind")
+    st.caption("Achieved = Households reached when the unit is Households; otherwise ACTIVITY REACHED, or NUMBER OF RELIEF ITEMS "
+               "DISTRIBUTED when that is blank. Red numbers = entries with people reached but no output filled in the 5W sheet.")
+    area = df[df["code"] != "OT1"].groupby(["group", "palika"])["people"].sum().reset_index()
+    fig = px.bar(area, x="group", y="people", color="palika", barmode="group", color_discrete_map=PAL_COLORS,
+                 category_orders={"group": ["Water", "Sanitation", "Hygiene"], "palika": PALIKAS},
+                 labels={"group": "WASH Area", "people": "People reached (sum of activities)", "palika": "Palika"},
+                 title="People reached by WASH Area and Palika")
+    fig.update_layout(height=380, margin=dict(t=60, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+
+# --------------------------------------------------------------------------- tab 3: one Palika
+with tabs[2]:
     p = st.radio("Palika", PALIKAS, horizontal=True, label_visibility="collapsed")
     d = df[df["palika"] == p]
     a = mat[p][mat[p] > 0].sort_values(ascending=False)
@@ -444,8 +511,8 @@ with tabs[1]:
     else:
         st.info(f"No people reached recorded for {p} with the current filters.")
 
-# --------------------------------------------------------------------------- tab 3: data check
-with tabs[2]:
+# --------------------------------------------------------------------------- tab 4: data check
+with tabs[3]:
     st.write(f"**{n_rep} repeated entries** found in the sheet" +
              (" – they are left out of all numbers above." if drop_rep else " – currently **included** (see sidebar)."))
     iss = df_all[df_all["issue"] != ""].sort_values(["repeat", "sheet_row"], ascending=[False, True])
