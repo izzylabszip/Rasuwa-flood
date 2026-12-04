@@ -208,7 +208,7 @@ def load(file_bytes: bytes) -> pd.DataFrame:
         if r["repeat"]:
             n.append(f"Repeated entry – same as row {int(r['repeat_of'])}")
         if r["people"] == 0 and br[i] > 0:
-            n.append("Total people reached is blank but the breakdown is filled")
+            n.append("Total people reached is blank but the breakdown is filled – not counted in any indicator until the total is entered")
         if r["people"] > 0 and r["girls"] + r["boys"] > 0 and r["women"] + r["men"] == r["people"]:
             n.append("Women + Men already equal the total, so girls/boys are counted twice")
         elif r["people"] > 0 and br[i] > r["people"]:
@@ -322,18 +322,20 @@ def indicator_rows(d: pd.DataFrame, code: str) -> pd.DataFrame:
     """Which 5W rows feed each weekly indicator – based on the reference codes."""
     d = d[d["water_ok"]]          # tested sources with E. coli (and not yet chlorinated) are not counted
     c, g = d["code"], d["group"]
-    if code == "W2":            # Water area: EW1-EW6, WR1-WR3
-        return d[g == "Water"]
-    if code == "W3S":           # Sanitation area: ES1-ES5, EN1-EN3
-        return d[g == "Sanitation"]
+    if code == "W2":            # Water area: EW1-EW3, EW5-EW6, WR1-WR3 (buckets/jerrycans EW4 are supplies, not water access)
+        return d[(g == "Water") & ~c.str.startswith("EW4")]
+    if code == "W3S":           # toilets, latrines, handwashing, bathing (ES); environmental cleaning EN is reported separately
+        return d[c.str.startswith("ES")]
     if code == "W3M":           # hygiene promotion (HP1) + hygiene kits / MHM kits (HS1.1, HS1.2)
         return d[c.str.startswith("HP1") | c.isin(["HS1.1", "HS1.2"])]
-    if code == "W4":            # children reached through any activity (excl. Other WASH)
-        return d[c != "OT1"]
+    if code == "W4":            # children reached through sanitation & hygiene (schools, CFS, kits, sessions) – not water schemes
+        return d[(g != "Water") & (c != "OT1")]
     if code == "W5H":           # Hygiene area (HS, HP) + household water treatment (EW3, Piyush/filters)
         return d[(g == "Hygiene") | c.str.startswith("EW3")]
-    if code == "W5S":           # supplies: hygiene supplies (HS1) + household water treatment (EW3) + storage (EW4)
-        return d[c.str.startswith(("HS1", "EW3", "EW4"))]
+    if code == "W5S":           # supplies: hygiene supplies (HS1) + household water treatment (EW3); buckets (EW4) not added
+        return d[c.str.startswith(("HS1", "EW3"))]
+    if code == "CB":            # capacity building: Other WASH entries for training / orientation (women + men)
+        return d[(c == "OT1") & d["description"].str.lower().str.contains("training|orientation|capacity")]
     return d.iloc[0:0]
 
 
@@ -343,9 +345,11 @@ def people_for(d: pd.DataFrame, code: str) -> pd.Series:
         # if Women+Men already equal the total, the girls are inside 'Women' – don't add them again
         inside = (d["women"] + d["men"] == d["people"]) & (d["girls"] + d["boys"] > 0)
         v = d["women"] + d["girls"].where(~inside, 0)
-        return v.clip(upper=d["people"].where(d["people"] > 0, v))
+        return v.clip(upper=d["people"]).where(d["people"] > 0, 0)   # rows with total reached blank/0 are not counted
+    if code == "CB":
+        return d["people"].where(d["people"] > 0, d["women"] + d["men"] + d["girls"] + d["boys"])
     if code == "W4":
-        return (d["girls"] + d["boys"]).clip(upper=d["people"].where(d["people"] > 0, d["girls"] + d["boys"]))
+        return (d["girls"] + d["boys"]).clip(upper=d["people"]).where(d["people"] > 0, 0)
     return d["people"]
 
 
@@ -372,17 +376,47 @@ default_week = (last_fri - _dt.timedelta(days=7), last_fri)
 st.title("Rasuwa Flood Response – UNICEF WASH Nepal")
 st.caption("Key activities implemented and progress achieved · calculated from the 5W Data Entry sheet")
 
-wk = st.date_input("Reporting week (by activity start date)", value=default_week, format="DD/MM/YYYY")
-wk_start, wk_end = (wk if isinstance(wk, (list, tuple)) and len(wk) == 2 else default_week)
-in_week = df["start"].between(pd.Timestamp(wk_start), pd.Timestamp(wk_end))
-week_label = f"This week ({wk_start:%d %b} – {wk_end:%d %b})"
+# --- last weekly report: a saved copy of the 5W sheet as it was when the last weekly update was sent
+LR_PATH = Path(__file__).parent / "data" / "rasuwa_5w_last_report.xlsx"
+LR_DATE_PATH = Path(__file__).parent / "data" / "last_report_date.txt"
+last_report_date = (pd.Timestamp(LR_DATE_PATH.read_text().strip()).date() if LR_DATE_PATH.exists() else None)
+df_last = None
+if LR_PATH.exists():
+    _l = load(LR_PATH.read_bytes())
+    _l = _l[_l["status"].isin(sel_status)]
+    df_last = _l[~_l["repeat"]] if drop_rep else _l
+
+modes = (["New since last report", "By activity start date"] if df_last is not None else ["By activity start date"])
+mode = st.radio("How to count *This week*", modes, horizontal=True,
+                help="New since last report = cumulative now minus cumulative in the 5W copy saved at the last weekly "
+                     "report, so late entries (activities done earlier but entered this week) are included. "
+                     "By activity start date = only activities that started inside the chosen dates.")
+since_last = mode.startswith("New")
+if since_last:
+    wk_start, wk_end = last_report_date or default_week[0], today
+    week_label = f"This week ({wk_start:%d %b} – {wk_end:%d %b})"
+    in_week = pd.Series(False, index=df.index)
+else:
+    wk = st.date_input("Reporting week (by activity start date)", value=default_week, format="DD/MM/YYYY")
+    wk_start, wk_end = (wk if isinstance(wk, (list, tuple)) and len(wk) == 2 else default_week)
+    in_week = df["start"].between(pd.Timestamp(wk_start), pd.Timestamp(wk_end))
+    week_label = f"This week ({wk_start:%d %b} – {wk_end:%d %b})"
+
+
+def week_value(d_now: pd.DataFrame, code: str, palika=None) -> float:
+    if palika:
+        d_now = d_now[d_now["palika"] == palika]
+    if since_last:
+        b = df_last if palika is None else df_last[df_last["palika"] == palika]
+        return max(indicator_value(d_now, code) - indicator_value(b, code), 0.0)
+    return indicator_value(d_now[d_now.index.isin(df.index[in_week])], code)
 
 OUT_COLORS = {"W2": ("#E4E0F0", "#1F6E9C"), "W3S": ("#E9E9E9", "#9C6B00"), "W3M": ("#E9E9E9", "#9C6B00"),
               "W4": ("#CFE8F3", "#6B3FA0"), "W5H": ("#D5EEDD", "#2E7D4F"), "W5S": ("#D5EEDD", "#2E7D4F")}
 rows, export = [], []
-for _, t in targets.iterrows():
+for _, t in targets[targets["code"] != "CB"].iterrows():
     cum = indicator_value(df, t["code"])
-    wkv = indicator_value(df[in_week], t["code"])
+    wkv = week_value(df, t["code"])
     pct = cum / t["target"] * 100 if t["target"] else 0
     bg, fg = OUT_COLORS.get(t["code"], ("#F3F4F6", "#1F3864"))
     bar_c = "#2CA02C" if pct >= 100 else ("#1B7A8C" if pct >= 50 else "#F2B705")
@@ -437,6 +471,96 @@ with st.expander("Indicators by Palika (cumulative)"):
                       index=[f'{o} – {i}' for o, i in zip(targets["output"], targets["indicator"])])
     pp["Target"] = targets["target"].values
     st.dataframe(pp.style.format("{:,.0f}"), use_container_width=True)
+
+st.divider()
+# --------------------------------------------------------------------------- weekly WASH result update by Palika
+st.markdown("### Weekly WASH Result Update by Palika")
+st.caption("Bhotekoshi Floods WASH Response, Rasuwa – UNICEF & IPs response. Same layout as the cluster weekly sheet; "
+           "remarks are written from the 5W entries.")
+WEEKLY = [("W2", "People accessing sufficient quantity and quality of water"),
+          ("W3S", "People accessing safe sanitation facilities and services"),
+          ("W5H", "Affected people reached with hygiene promotion"),
+          ("CB", "Capacity building")]
+SHORT = {"EW1": "emergency water", "EW2": "community tanks", "EW3": "household water treatment",
+         "EW5": "system chlorination", "EW6": "water-quality testing (E. coli not found)", "WR1": "water supply repair",
+         "WR2": "O&M support", "ES1": "temporary toilets", "ES2": "sanitation facility repair/reconstruction",
+         "ES3": "handwashing", "ES4": "bathing", "ES5": "desludging", "HS1": "hygiene kits / items",
+         "HP1": "hygiene sessions", "HP2": "IEC", "OT1": "orientation / training"}
+
+
+def _short(code):
+    return SHORT.get(str(code).split(".")[0], str(code))
+
+
+def _key(d):
+    return list(zip(d["palika"], d["ward"].astype(str), d["activity"], d["people"]))
+
+
+def remark(code, p):
+    d = indicator_rows(df[df["palika"] == p], code).copy()
+    if d.empty:
+        return ""
+    d["_v"] = people_for(d, code)
+    tot = indicator_value(df[df["palika"] == p], code)
+    parts = d.groupby(d["code"].map(lambda c: str(c).split(".")[0]))["_v"].sum().sort_values(ascending=False)
+    txt = f"{p} {tot:,.0f} = " + " + ".join(f"{_short(c)} {v:,.0f}" for c, v in parts.items() if v > 0)
+    if parts.sum() > tot:
+        txt += " (same people at the same site counted once)"
+    if since_last:
+        b = indicator_rows(df_last[df_last["palika"] == p], code)
+        bk = set(_key(b))
+        new = d[[k not in bk for k in _key(d)]]
+        new = new[new["_v"] > 0]
+        if len(new):
+            txt += ". New or updated this week: " + "; ".join(
+                f"{(r['location'] or 'ward ' + r['ward'])[:40]} ({_short(r['code'])}, {r['_v']:,.0f})" for _, r in new.iterrows())
+    return txt + "."
+
+
+wk_rows, wk_export = [], []
+for code, label in WEEKLY:
+    cells, rec = [], {"Indicator": label}
+    for p in PALIKAS:
+        cum = indicator_value(df[df["palika"] == p], code)
+        w = week_value(df, code, p)
+        cells.append(f'<td class="r">{w:,.0f}</td><td class="r big">{cum:,.0f}</td><td>5W</td>')
+        rec.update({f"{p} – this week": round(w), f"{p} – cumulative": round(cum), f"{p} – verification": "5W"})
+    rem = " ".join(remark(code, p) for p in PALIKAS if indicator_value(df[df["palika"] == p], code) > 0)
+    if code == "W2":
+        held = df[df["code"].str.startswith("EW6") & ~df["water_ok"]]
+        if len(held):
+            hp = held.groupby("palika")["people"].sum()
+            rem += " On hold (E. coli found, not yet chlorinated): " + ", ".join(f"{k} {v:,.0f}" for k, v in hp.items()) + "."
+        rem += " Buckets/Piyush are counted under WASH supplies, not water."
+    if code == "W3S":
+        en = df[df["code"].str.startswith("EN")]
+        if en["people"].sum():
+            rem += (" Not counted here – environmental cleaning/disinfection: " +
+                    ", ".join(f"{k} {v:,.0f}" for k, v in en.groupby("palika")["people"].sum().items()) + ".")
+    if code == "W5H":
+        rem += " Same person counted once."
+    rec["Remarks"] = rem
+    wk_export.append(rec)
+    wk_rows.append(f'<tr><td style="font-weight:600">{label}</td>{"".join(cells)}<td class="rem">{rem}</td></tr>')
+
+cum_lbl = f"Cumulative as of {today:%d %b}"
+head1 = "".join(f'<th colspan="3" style="text-align:center">UNICEF &amp; IPs Response ({p} RM)</th>' for p in PALIKAS)
+head2 = "".join(f'<th class="r">This week</th><th class="r">{cum_lbl}</th><th>Verification</th>' for _ in PALIKAS)
+st.markdown("""<style>table.wk{width:100%;border-collapse:collapse;font-size:.85rem}
+ table.wk th{background:#4B3577;color:#fff;padding:6px;border:1px solid #fff}
+ table.wk td{background:#F2DCDB;padding:6px;border:1px solid #fff;vertical-align:top}
+ table.wk td.r,table.wk th.r{text-align:right} table.wk td.big{font-weight:800}
+ table.wk td.rem{background:#fff;min-width:320px;font-size:.8rem}</style>""", unsafe_allow_html=True)
+st.markdown(f'<div class="ind-wrap"><table class="wk"><tr><th rowspan="2">Indicator</th>{head1}'
+            f'<th rowspan="2">Remarks</th></tr><tr>{head2}</tr>' + "".join(wk_rows) + "</table></div>",
+            unsafe_allow_html=True)
+wbuf = io.BytesIO()
+with pd.ExcelWriter(wbuf, engine="openpyxl") as xw:
+    pd.DataFrame(wk_export).to_excel(xw, index=False, sheet_name="Weekly by Palika")
+st.download_button("⬇️ Download weekly Palika update (Excel)", wbuf.getvalue(), f"Rasuwa_WASH_weekly_by_palika_{today:%d%b%Y}.xlsx")
+if since_last:
+    st.caption(f"*This week* = new since the last weekly report ({wk_start:%d %b}). After sending this week's update, replace "
+               "`data/rasuwa_5w_last_report.xlsx` with today's 5W file and put today's date in `data/last_report_date.txt`.")
 
 st.divider()
 # --- Palika cards
